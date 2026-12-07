@@ -137,6 +137,8 @@ export const buildLeadAnalysisCompletionParams = ({
  * Handles communication with OpenRouter and validation
  */
 
+const paymentRequired = error => Number(error.status ?? error.response?.status ?? error.code) === 402;
+
 /**
  * Double check a potential lead with a stronger model (Gemini 3 Pro)
  * @param {object} message - Original message
@@ -145,7 +147,7 @@ export const buildLeadAnalysisCompletionParams = ({
  * @param {string} apiKey - OpenRouter API key
  * @returns {object} Verification result
  */
-export const doubleCheckLead = async (message, initialAnalysis, userCriteria, apiKey, userId = null, { rescore = false } = {}) => {
+export const doubleCheckLead = async (message, initialAnalysis, userCriteria, apiKey, userId = null, { rescore = false, onPaymentRequired } = {}) => {
   const startTime = Date.now();
   const model = process.env.DOUBLE_CHECK_MODEL || 'policy/lead-doublecheck';
 
@@ -282,6 +284,7 @@ export const doubleCheckLead = async (message, initialAnalysis, userCriteria, ap
 
   } catch (error) {
     logger.error('Double check failed', { error: error.message, messageId: message.id });
+    if (paymentRequired(error)) await onPaymentRequired?.();
     // Unavailable verification is neither a positive verdict nor a rejection.
     // The scanner retains this message and backs off before trying again.
     const retryAfter = error.headers?.get?.('retry-after') ?? error.headers?.['retry-after'];
@@ -468,6 +471,7 @@ export const analyzeMessage = async (message, userCriteria, apiKey, options = {}
     };
 
     logger.error('AI analysis failed', errorDetails);
+    if (paymentRequired(error)) await options.onPaymentRequired?.();
     
     throw new AIServiceError('Failed to analyze message', {
       messageId: message.id,
@@ -783,6 +787,11 @@ export const analyzeMessageBatch = async (messages, userCriteria, apiKey, option
     };
 
     logger.error('Batch AI analysis failed', errorDetails);
+    if (options.onPaymentRequired && paymentRequired(error)) {
+      await options.onPaymentRequired();
+      // Individual retries use the same depleted balance. Keep the chunk for retry.
+      throw error;
+    }
 
     const statusCode = error.status || error.code;
     if (statusCode === 429) {
@@ -824,7 +833,8 @@ export const analyzeBatch = async (messages, userCriteria, apiKey, options = {})
     useBatchApi = true, // Use batch API (5 messages per call)
     batchSize = 5, // Messages per API call
     userId = null, // for api_usage cost logging
-    configId = null
+    configId = null,
+    onPaymentRequired
   } = options;
   
   const startTime = Date.now();
@@ -866,7 +876,7 @@ export const analyzeBatch = async (messages, userCriteria, apiKey, options = {})
       tasks.push(async () => {
       try {
         // Single API call for all messages in chunk
-        const chunkResults = await analyzeMessageBatch(chunk, userCriteria, apiKey, { userId, configId });
+        const chunkResults = await analyzeMessageBatch(chunk, userCriteria, apiKey, { userId, configId, onPaymentRequired });
         
         // Process results
         for (let j = 0; j < chunk.length; j++) {
@@ -924,7 +934,7 @@ export const analyzeBatch = async (messages, userCriteria, apiKey, options = {})
     // Also using queue for consistency
     const tasks = messages.map(message => async () => {
         try {
-          const result = await analyzeMessage(message, userCriteria, apiKey, { configId });
+          const result = await analyzeMessage(message, userCriteria, apiKey, { configId, onPaymentRequired });
           
           results.analyzed.push(result);
           results.stats.analyzed++;

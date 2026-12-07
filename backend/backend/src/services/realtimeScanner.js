@@ -11,6 +11,9 @@ import { isSleepTime } from '../utils/sleepWindow.js';
 import { processScanPage } from './scanProgress.js';
 import { createVerificationGate } from './verificationGate.js';
 import { joynioCriteria, reviewJoynioCandidates } from './joynioLeadPolicy.js';
+import { isPolzaConfig, polzaCriteria, reviewPolzaCandidates } from './polzaLeadPolicy.js';
+import { createPolzaBalanceAlert } from './polzaBalanceAlert.js';
+import { sendMessage } from '../config/telegram.js';
 import logger from '../utils/logger.js';
 
 /**
@@ -196,6 +199,7 @@ let redeliveryTimer = null;
 let userLastProcessedIds = new Map();
 const userCompletedIds = new Map();
 const verificationGate = createVerificationGate(doubleCheckLead);
+const notifyBalance = createPolzaBalanceAlert(sendMessage);
 
 // Track per-user sleep state so we only log transitions (asleep<->awake), not every 5s tick
 let userSleepState = new Map();
@@ -429,11 +433,13 @@ const processMessagesForUser = async (messages, userConfig) => {
   if (messages.length === 0) return [];
 
   try {
-    const criteria = joynioCriteria(userConfig);
+    const polza = isPolzaConfig(userConfig);
+    const onPaymentRequired = polza ? () => notifyBalance(userConfig) : undefined;
+    const criteria = polza ? polzaCriteria(userConfig) : joynioCriteria(userConfig);
     // Pre-filter messages (with optional embedding rescue for keyword-rejected)
     const preFilterResult = await preFilterMessages(
       messages,
-      criteria,
+      polza ? userConfig.lead_prompt : criteria,
       { userId, apiKey: userConfig.openrouter_api_key }
     );
 
@@ -487,6 +493,7 @@ const processMessagesForUser = async (messages, userConfig) => {
           useBatchApi: process.env.USE_BATCH_API !== 'false', // Enable by default
           batchSize: resolveAnalysisBatchSize(userConfig.id, parseInt(process.env.BATCH_SIZE || '5', 10)),
           userId, // for api_usage cost logging
+          onPaymentRequired,
           configId: userConfig.id
         }
       );
@@ -520,13 +527,14 @@ const processMessagesForUser = async (messages, userConfig) => {
         `All ${analysisResults.stats.failed} messages failed AI analysis — likely rate limited, will retry next cycle`
       );
     }
-    const reviewed = await reviewJoynioCandidates(
+    const reviewCandidates = polza ? reviewPolzaCandidates : reviewJoynioCandidates;
+    const reviewed = await reviewCandidates(
       preFilterResult.passed, analysisResults, userConfig,
       async (message, first) => {
         const result = await verificationGate.check(
-          message, first, criteria, userConfig.openrouter_api_key, userId, { rescore: true }
+          message, first, criteria, userConfig.openrouter_api_key, userId, { rescore: true, onPaymentRequired }
         );
-        logger.info('Joynio direct request independently evaluated', {
+        logger.info(polza ? 'Polza cold email request independently evaluated' : 'Joynio direct request independently evaluated', {
           userId, messageId: message.id, originalScore: first.confidence_score,
           confidence: result.confidence, verified: result.verified, retryable: result.retryable
         });
@@ -557,7 +565,8 @@ const processMessagesForUser = async (messages, userConfig) => {
             match.analysis.aiResponse,
             criteria,
             userConfig.openrouter_api_key,
-            userId
+            userId,
+            { onPaymentRequired }
           );
 
           if (verification.retryable) {

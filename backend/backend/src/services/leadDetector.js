@@ -6,6 +6,7 @@ import { optimizeBatchSize, recordUsage } from './costOptimizer.js';
 import logger from '../utils/logger.js';
 import { DatabaseError } from '../utils/errorHandler.js';
 import { canUpgradeJoynioDuplicate, isDirectJoynioCandidate, isJoynioConfig } from './joynioLeadPolicy.js';
+import { canAcceptPolzaRepeat, isPolzaConfig } from './polzaLeadPolicy.js';
 
 /**
  * Gemini double-check cost optimization
@@ -242,7 +243,9 @@ export const saveDetectedLead = async (userId, message, analysis, config = null)
       .eq('message_id', message.id)
       .limit(1);
 
+    const polza = isPolzaConfig(config) && config.user_id === userId;
     if (exactCheckError) {
+      if (polza) throw exactCheckError;
       logger.warn('Failed to check exact lead duplicate, proceeding with save', {
         userId,
         messageId: message.id,
@@ -267,7 +270,7 @@ export const saveDetectedLead = async (userId, message, analysis, config = null)
     // Build duplicate check query
     let duplicateQuery = supabase
       .from('detected_leads')
-      .select(joynioUpgrade
+      .select(joynioUpgrade || polza
         ? 'id, detected_at, sender_id, message_id, confidence_score, posted_to_telegram, is_contacted, lead_status, skip_reason, notes'
         : 'id, detected_at, sender_id')
       .eq('user_id', userId)
@@ -282,16 +285,20 @@ export const saveDetectedLead = async (userId, message, analysis, config = null)
       duplicateQuery = duplicateQuery.eq('message_hash', messageHash);
     }
     
-    const { data: existingLeads, error: checkError } = await duplicateQuery.limit(joynioUpgrade ? 2 : 1);
+    const duplicateLimit = polza ? 10 : joynioUpgrade ? 2 : 1;
+    const { data: existingLeads, error: checkError } = await duplicateQuery.limit(duplicateLimit);
     
     if (checkError) {
-      if (joynioUpgrade) throw checkError;
+      if (joynioUpgrade || polza) throw checkError;
       logger.warn('Failed to check for duplicates, proceeding with save', {
         error: checkError.message
       });
     }
     
-    if (existingLeads && existingLeads.length > 0) {
+    // A new qualifying message is a separate record. Never overwrite the earlier lead.
+    const acceptRepeat = polza && existingLeads?.length > 0 && existingLeads.length < duplicateLimit &&
+      canAcceptPolzaRepeat(existingLeads, message, leadData.confidence_score, config, now);
+    if (existingLeads && existingLeads.length > 0 && !acceptRepeat) {
       const existing = existingLeads[0];
       if (joynioUpgrade && existingLeads.length === 1 && existing.posted_to_telegram === false &&
           existing.confidence_score < Number(config.telegram_min_confidence) &&
