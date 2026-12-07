@@ -1,6 +1,26 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { processScanPage } from './scanProgress.js';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { processScanPage, takeScanHandoff } from './scanProgress.js';
+
+test('deployment handoff is scoped to active accounts and consumed once; no stale replay', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'scan-resume-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'positions.json');
+  const users = [{ user_id: 'a' }, { user_id: 'b' }];
+  const now = Date.now();
+  const save = positions => writeFileSync(path, JSON.stringify({ positions, createdAt: now }));
+  assert.equal(takeScanHandoff(users, path, now).size, 0);
+  save({ a: 120, b: 0 });
+  assert.throws(() => takeScanHandoff(users, path, now), /Incomplete/);
+  save({ a: 120, b: 110, inactive: 70 });
+  assert.deepEqual([...takeScanHandoff(users, path, now + 300000)], [['a', 120], ['b', 110]]);
+  assert.equal(takeScanHandoff(users, path, now + 300001).size, 0);
+  save({ a: 100, b: 90 });
+  assert.equal(takeScanHandoff(users, path, now + 600001).size, 0);
+});
 
 test('partial failure retains cursor and retries only failed messages', async () => {
   const messages = [10, 20, 30].map(id => ({ id }));

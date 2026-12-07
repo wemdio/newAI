@@ -1,3 +1,28 @@
+import { readFileSync, unlinkSync } from 'node:fs';
+
+// Optional deployment handoff, placed outside the web root before the first poll.
+// Consume once: a later restart or a reactivated account must not replay this page.
+export function takeScanHandoff(activeUsers, path = '.scan-resume.json', now = Date.now()) {
+  let raw;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return new Map();
+    throw error;
+  }
+  const { createdAt, positions } = JSON.parse(raw);
+  const cursors = new Map();
+  if (Number.isSafeInteger(createdAt) && createdAt <= now && now - createdAt <= 10 * 60000) {
+    for (const { user_id } of activeUsers) {
+      const id = positions?.[user_id];
+      if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Incomplete scan handoff');
+      cursors.set(user_id, id);
+    }
+  }
+  unlinkSync(path);
+  return cursors;
+}
+
 // Keep the cursor before the first failure, while avoiding repeated paid analysis
 // of later messages that have already completed in this polling page.
 export const processScanPage = async (messages, previousId, completedIds, processMessages) => {

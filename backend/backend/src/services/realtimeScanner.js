@@ -8,7 +8,7 @@ import { postLeadToChannel, markLeadAsPosted } from './telegramPoster.js';
 import { generateMessageSuggestion } from './messageSuggestion.js';
 import { retryUnpostedLeads } from './leadRedelivery.js';
 import { isSleepTime } from '../utils/sleepWindow.js';
-import { processScanPage } from './scanProgress.js';
+import { processScanPage, takeScanHandoff } from './scanProgress.js';
 import { createVerificationGate } from './verificationGate.js';
 import { joynioCriteria, reviewJoynioCandidates } from './joynioLeadPolicy.js';
 import { isPolzaConfig, polzaCriteria, reviewPolzaCandidates } from './polzaLeadPolicy.js';
@@ -288,6 +288,13 @@ const processBatch = async () => {
       count: activeUsers.length,
       userIds: activeUsers.map(u => u.user_id.substring(0, 8) + '...')
     });
+
+    if (userLastProcessedIds.size === 0) {
+      userLastProcessedIds = takeScanHandoff(activeUsers);
+      if (userLastProcessedIds.size) {
+        logger.info('Resumed scan positions after deployment', { count: userLastProcessedIds.size });
+      }
+    }
 
     // Process for each active user independently
     for (const userConfig of activeUsers) {
