@@ -9,10 +9,10 @@ from aiogram import Bot
 from .config import Config
 from .constants import CATEGORY_BY_ID, CATEGORIES
 from .db import Database
-from .formatters import format_lead_text
+from .formatters import format_lead_text, has_contact
 from .keyboards import lead_actions_keyboard
 from .leads import Lead, LeadService
-from .utils import extract_contact_url, is_contact_hidden, parse_iso
+from .utils import is_contact_hidden, parse_iso
 
 
 async def start_lead_polling(bot: Bot, db: Database, lead_service: LeadService, config: Config) -> None:
@@ -68,10 +68,13 @@ async def _deliver_lead_to_category(bot: Bot, db: Database, config: Config, lead
         free_started = int(row["free_started"] or 0)
         if not free_started and not _is_subscription_active(row, now):
             continue
-        if await db.was_sent_lead(user_id, lead.lead_id):
+        balance = await db.balance_for_delivery(user_id, lead.lead_id)
+        if balance is None:
             continue
-        text = format_lead_text(lead, category)
-        reply_markup = lead_actions_keyboard(lead.category_id, extract_contact_url(lead.contact))
+        text = format_lead_text(lead, category, balance)
+        reply_markup = lead_actions_keyboard(
+            lead.category_id, locked_lead_id=lead.lead_id if has_contact(lead) else None,
+        )
         try:
             await bot.send_message(telegram_id, text, reply_markup=reply_markup)
         except Exception as exc:

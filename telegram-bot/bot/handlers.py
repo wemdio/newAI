@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import datetime, timezone
 
+import asyncpg
 from aiogram import F, Router
 from aiogram.exceptions import (
     TelegramAPIError,
@@ -22,13 +24,14 @@ from aiogram.types import (
 from .config import Config
 from .constants import CATEGORY_BY_CODE, CATEGORY_BY_ID, CATEGORIES, Category
 from .db import Database
-from .formatters import format_lead_text
+from .formatters import format_lead_text, has_contact
 from .keyboards import (
     categories_keyboard,
     lead_actions_keyboard,
     main_menu_keyboard,
     my_actions_keyboard,
     offer_keyboard,
+    points_keyboard,
     post_activation_keyboard,
     start_keyboard,
 )
@@ -39,16 +42,19 @@ from .texts import (
     POLZA_OFFER_HTML,
     admin_stats_text,
     autorenew_disabled_text,
+    balance_text,
     categories_text,
     grant_message,
     help_text,
-    invite_link_text,
     my_subscriptions_text,
+    points_text,
 )
 from .utils import extract_contact_url, is_contact_hidden, iso_now, parse_iso
 
 router = Router()
 log = logging.getLogger(__name__)
+_POINTS_ERRORS = (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, asyncio.TimeoutError, RuntimeError)
+_UNAVAILABLE = "Баллы временно недоступны. Попробуйте ещё раз позже."
 
 
 async def _show_offer(message: Message, continue_to: str = "categories", title: str = "") -> None:
@@ -60,24 +66,23 @@ async def _show_offer(message: Message, continue_to: str = "categories", title: 
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, db: Database, config: Config) -> None:
-    user_id = await db.ensure_user(message.from_user.id, message.from_user.username)
-    is_admin = message.from_user.id in config.admin_ids
-    await message.answer(START_TEXT, reply_markup=start_keyboard())
-    await message.answer("Меню", reply_markup=main_menu_keyboard(is_admin))
-
+    if message.chat.type != "private":
+        return
     args = (message.text or "").split(maxsplit=1)
-    if len(args) > 1 and args[1].startswith("ref_"):
-        try:
-            referrer_telegram_id = int(args[1][4:])
-        except ValueError:
-            return
-        if referrer_telegram_id == message.from_user.id:
-            return
-        referrer_row = await db.get_user_by_telegram_id(referrer_telegram_id)
-        if not referrer_row:
-            return
-        referrer_id = int(referrer_row["id"])
-        await db.save_referral(user_id, referrer_id)
+    ref = re.fullmatch(r"ref_([1-9][0-9]{0,17})", args[1]) if len(args) == 2 else None
+    try:
+        balance = await db.register_start(
+            message.from_user.id, message.from_user.username, int(ref[1]) if ref else None,
+        )
+    except _POINTS_ERRORS:
+        log.exception("Could not register leadbot account")
+        await message.answer(_UNAVAILABLE)
+        return
+    is_admin = message.from_user.id in config.admin_ids
+    await message.answer(f"{START_TEXT}\n\n{balance_text(balance)}", reply_markup=start_keyboard())
+    await message.answer("Меню", reply_markup=main_menu_keyboard(is_admin))
+    if ref:
+        await cmd_categories(message)
 
 
 @router.message(Command("pay", "promo"))
@@ -104,19 +109,38 @@ async def cb_categories(query: CallbackQuery) -> None:
     await query.answer()
 
 
-@router.callback_query(F.data == "invite_friend")
-async def cb_invite_friend(query: CallbackQuery) -> None:
-    bot_user = await query.bot.get_me()
-    link = f"https://t.me/{bot_user.username}?start=ref_{query.from_user.id}"
-    await query.message.answer(invite_link_text(link))
+async def _invite_link(message: Message) -> str:
+    me = await message.bot.me()
+    return f"https://t.me/{me.username}?start=ref_{message.chat.id}"
+
+
+async def _show_points(message: Message, db: Database, username: str | None) -> None:
+    if message.chat.type != "private":
+        return
+    try:
+        user_id = await db.ensure_user(message.chat.id, username)
+        balance, friends = await db.points_summary(user_id)
+    except _POINTS_ERRORS:
+        log.exception("Could not load points")
+        await message.answer(_UNAVAILABLE)
+        return
+    link = await _invite_link(message)
+    await message.answer(points_text(balance, friends, link), reply_markup=points_keyboard(link),
+                         disable_web_page_preview=True)
+
+
+@router.callback_query(F.data.in_({"invite_friend", "points"}))
+async def cb_invite_friend(query: CallbackQuery, db: Database) -> None:
+    if not await _private_card(query):
+        return
     await query.answer()
+    await _show_points(query.message, db, query.from_user.username)
 
 
-@router.message(F.text == "Позвать друга")
-async def msg_invite_friend(message: Message) -> None:
-    bot_user = await message.bot.get_me()
-    link = f"https://t.me/{bot_user.username}?start=ref_{message.from_user.id}"
-    await message.answer(invite_link_text(link))
+@router.message(Command("points"))
+@router.message(F.text.in_({"Позвать друга", "Баллы и друзья"}))
+async def msg_invite_friend(message: Message, db: Database) -> None:
+    await _show_points(message, db, message.from_user.username)
 
 
 @router.callback_query(F.data.startswith("cat:"))
@@ -137,10 +161,21 @@ def _category_id(data: str) -> int | None:
     return int(value) if value.isascii() and value.isdigit() else None
 
 
+async def _private_card(query: CallbackQuery) -> bool:
+    msg = query.message
+    if (not isinstance(msg, Message) or msg.chat.type != "private"
+            or msg.chat.id != query.from_user.id or not msg.from_user or msg.from_user.id != query.bot.id):
+        await query.answer("Откройте заявку в личном чате с ботом.", show_alert=True)
+        return False
+    return True
+
+
 @router.callback_query(F.data.startswith("activate:"))
 async def cb_free_leads(
     query: CallbackQuery, db: Database, config: Config, leads: LeadService
 ) -> None:
+    if not await _private_card(query):
+        return
     category_id = _category_id(query.data)
     category = CATEGORY_BY_ID.get(category_id)
     if not category:
@@ -151,7 +186,7 @@ async def cb_free_leads(
     if int(state["free_started"]) == 1:
         await query.message.answer(
             "Эта категория уже подключена. Новые заявки приходят бесплатно.",
-            reply_markup=lead_actions_keyboard(category_id, None),
+            reply_markup=lead_actions_keyboard(category_id),
         )
         await query.answer()
         return
@@ -207,9 +242,9 @@ async def _refresh_legacy_contact_card(query: CallbackQuery, category: Category)
         return
     try:
         await msg.edit_text(
-            before + "\n\nКонтакт доступен бесплатно." + source, parse_mode=None,
+            before + "\n\nКонтакт скрыт. Открыть за 1 балл." + source, parse_mode=None,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="Открыть контакт бесплатно", callback_data=query.data),
+                InlineKeyboardButton(text="Открыть контакт за 1 балл", callback_data=query.data),
             ]]),
         )
     except TelegramAPIError as exc:
@@ -218,9 +253,13 @@ async def _refresh_legacy_contact_card(query: CallbackQuery, category: Category)
 
 @router.callback_query(F.data.startswith("buycontact:"))
 @router.callback_query(F.data.startswith("reveal:"))
-async def cb_contact(query: CallbackQuery, db: Database, leads: LeadService) -> None:
+@router.callback_query(F.data.startswith("unlock:"))
+async def cb_contact(query: CallbackQuery, db: Database) -> None:
+    if not await _private_card(query):
+        return
+    msg = query.message
     parts = query.data.split(":")
-    if len(parts) != 3 or not all(p.isascii() and p.isdigit() for p in parts[1:]):
+    if len(parts) != 3 or not all(p.isascii() and p.isdigit() and 0 < int(p) < 2**63 for p in parts[1:]):
         await query.answer("Некорректная ссылка", show_alert=True)
         return
     category_id, lead_id = map(int, parts[1:])
@@ -228,21 +267,39 @@ async def cb_contact(query: CallbackQuery, db: Database, leads: LeadService) -> 
     if not category:
         await query.answer("Категория не найдена", show_alert=True)
         return
-    if parts[0] == "buycontact":
+    # Legacy buttons promised money or free access. Never debit on those clicks.
+    if parts[0] != "unlock":
         await query.answer()
-        await _show_offer(query.message, f"reveal:{category_id}:{lead_id}")
+        await _show_offer(msg, f"unlock:{category_id}:{lead_id}")
         await _refresh_legacy_contact_card(query, category)
         return
-    user_id = await db.ensure_user(query.from_user.id, query.from_user.username)
-    lead = await leads.get_by_id(lead_id) if await db.was_sent_lead(user_id, lead_id) else None
-    if not lead or lead.category_id != category_id or not lead.contact or is_contact_hidden(lead.contact):
+    try:
+        result = await db.unlock_contact(query.from_user.id, category_id, lead_id)
+    except _POINTS_ERRORS:
+        log.exception("Could not unlock lead")
+        await query.answer(_UNAVAILABLE, show_alert=True)
+        return
+    if result is None:
         await query.answer("Контакт недоступен", show_alert=True)
         return
+    if result.lead is None:
+        await query.answer()
+        link = await _invite_link(msg)
+        await msg.answer(
+            "Баллы закончились. Пригласите друга, чтобы получить ещё 10 баллов. "
+            "Когда он впервые запустит бота, вернитесь к заявке.\n\n" + link,
+            reply_markup=points_keyboard(link, empty=True), disable_web_page_preview=True,
+        )
+        return
+    lead = Lead.from_row(result.lead)
+    text = format_lead_text(lead, category, result.balance, opened=True, charged=result.charged)
+    markup = lead_actions_keyboard(category_id, contact_url=extract_contact_url(lead.contact))
+    try:
+        await msg.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+    except TelegramBadRequest:
+        # Older Telegram messages may no longer be editable. Retrying is free.
+        await msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
     await query.answer()
-    await query.message.answer(
-        format_lead_text(lead, category),
-        reply_markup=lead_actions_keyboard(category_id, extract_contact_url(lead.contact)),
-    )
 
 
 @router.callback_query(F.data.startswith("paycheck:"))
@@ -278,6 +335,8 @@ async def cb_autorenew_off(query: CallbackQuery, db: Database, config: Config) -
 async def cb_next_lead(
     query: CallbackQuery, db: Database, leads: LeadService
 ) -> None:
+    if not await _private_card(query):
+        return
     category_id = _category_id(query.data)
     category = CATEGORY_BY_ID.get(category_id)
     if not category:
@@ -547,6 +606,12 @@ async def _send_next_lead(
     message: Message, db: Database, leads: LeadService,
     user_id: int, category_id: int, category: Category,
 ) -> bool:
+    try:
+        balance, _ = await db.points_summary(user_id)
+    except _POINTS_ERRORS:
+        log.exception("Could not load lead balance")
+        await message.answer(_UNAVAILABLE)
+        return True
     lead = await _get_pending_lead(leads, db, user_id, category_id)
     if not lead:
         max_sent_id = await db.get_max_sent_lead_id(user_id, category_id)
@@ -559,8 +624,8 @@ async def _send_next_lead(
         return False
 
     await message.answer(
-        format_lead_text(lead, category),
-        reply_markup=lead_actions_keyboard(category_id, extract_contact_url(lead.contact)),
+        format_lead_text(lead, category, balance),
+        reply_markup=lead_actions_keyboard(category_id, locked_lead_id=lead.lead_id if has_contact(lead) else None),
     )
     await db.mark_sent_lead(user_id, category_id, lead.lead_id)
     return True

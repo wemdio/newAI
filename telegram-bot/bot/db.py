@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import ssl
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Iterable, Optional, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -11,7 +12,7 @@ import asyncpg
 
 from .constants import CATEGORIES, Category
 from .promocodes import calculate_access_until
-from .utils import iso_now, now_utc
+from .utils import iso_now, is_contact_hidden, now_utc
 
 _UNSET = object()
 SCHEMA = "leadbot"
@@ -23,6 +24,13 @@ MISSING_SCHEMA_ERROR = (
 )
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ContactUnlock:
+    balance: int
+    charged: bool
+    lead: asyncpg.Record | None  # None means insufficient points.
 
 
 class Database:
@@ -127,6 +135,8 @@ class Database:
         pool = self._pool()
         try:
             await pool.fetchval(f"SELECT 1 FROM {SCHEMA}.categories LIMIT 1")
+            await pool.execute(f"SELECT points_balance FROM {SCHEMA}.users LIMIT 0")
+            await pool.execute(f"SELECT lead_id FROM {SCHEMA}.points_ledger LIMIT 0")
         except asyncpg.PostgresError as exc:
             raise RuntimeError(MISSING_SCHEMA_ERROR) from exc
         await self.upsert_categories(CATEGORIES)
@@ -189,32 +199,97 @@ class Database:
             user_id,
         )
 
-    async def save_referral(self, user_id: int, referrer_id: int) -> bool:
+    async def register_start(
+        self, telegram_id: int, username: str | None, inviter: int | None,
+    ) -> int:
+        """Only the transaction that creates the user can award a referral."""
+        async with self._pool().acquire() as conn, conn.transaction():
+            new = await conn.fetchrow(
+                f"""
+                INSERT INTO {SCHEMA}.users (telegram_id, username, created_at, referred_by)
+                VALUES ($1, $2, $3, (SELECT id FROM {SCHEMA}.users
+                                      WHERE telegram_id = $4 AND telegram_id <> $1))
+                ON CONFLICT (telegram_id) DO NOTHING
+                RETURNING id, referred_by, points_balance
+                """,
+                telegram_id, username, iso_now(), inviter,
+            )
+            if new is None:
+                return await conn.fetchval(
+                    f"UPDATE {SCHEMA}.users SET username = $2 WHERE telegram_id = $1 RETURNING points_balance",
+                    telegram_id, username,
+                )
+            if new["referred_by"] is not None:
+                await conn.execute(
+                    f"""
+                    WITH bonus AS (
+                        INSERT INTO {SCHEMA}.points_ledger (user_id, reason, delta, invitee_id)
+                        VALUES ($1, 'referral_bonus', 10, $2)
+                        RETURNING user_id, delta
+                    )
+                    UPDATE {SCHEMA}.users u SET points_balance = u.points_balance + b.delta
+                    FROM bonus b WHERE u.id = b.user_id
+                    """,
+                    new["referred_by"], new["id"],
+                )
+            return new["points_balance"]
+
+    async def points_summary(self, user_id: int) -> tuple[int, int]:
         row = await self._pool().fetchrow(
             f"""
-            UPDATE {SCHEMA}.users
-            SET referred_by = $1
-            WHERE id = $2 AND referred_by IS NULL AND id != $1
-            RETURNING id
-            """,
-            referrer_id,
-            user_id,
+            SELECT points_balance, (SELECT count(*) FROM {SCHEMA}.points_ledger
+                    WHERE user_id = $1 AND reason = 'referral_bonus') AS friends
+            FROM {SCHEMA}.users WHERE id = $1
+            """, user_id,
         )
-        return row is not None
+        if row is None:
+            raise RuntimeError("Unknown leadbot user")
+        return row["points_balance"], row["friends"]
 
-    async def add_referral_bonus(self, referrer_id: int, bonus: int = 10) -> int:
-        result = await self._pool().fetchval(
-            f"""
-            UPDATE {SCHEMA}.user_category_state
-            SET free_leads_total = free_leads_total + $1, updated_at = $2
-            WHERE user_id = $3
-            RETURNING user_id
-            """,
-            bonus,
-            iso_now(),
-            referrer_id,
-        )
-        return bonus if result is not None else 0
+    async def unlock_contact(
+        self, telegram_id: int, category_id: int, lead_id: int,
+    ) -> ContactUnlock | None:
+        # Serialize by account. Read the ledger in a fresh snapshot AFTER acquiring
+        # the lock, so a concurrent click sees even the last point already spent.
+        async with self._pool().acquire() as conn, conn.transaction():
+            user = await conn.fetchrow(
+                f"""SELECT id, points_balance FROM {SCHEMA}.users
+                    WHERE telegram_id = $1 FOR NO KEY UPDATE""", telegram_id,
+            )
+            if user is None:
+                return None
+            user_id = user["id"]
+            row = await conn.fetchrow(
+                f"""
+                SELECT l.*, EXISTS (
+                    SELECT 1 FROM {SCHEMA}.points_ledger WHERE user_id = $1 AND lead_id = $2
+                ) OR EXISTS (
+                    SELECT 1 FROM {SCHEMA}.payments WHERE user_id = $1 AND lead_id = $2
+                        AND lead_delivered_at IS NOT NULL
+                ) AS unlocked
+                FROM {SCHEMA}.sent_leads s JOIN {SCHEMA}.leads l USING (lead_id, category_id)
+                WHERE s.user_id = $1 AND s.lead_id = $2 AND s.category_id = $3
+                """, user_id, lead_id, category_id,
+            )
+            if not row or not (row["contact"] or "").strip() or is_contact_hidden(row["contact"]):
+                return None
+            if row["unlocked"]:
+                return ContactUnlock(user["points_balance"], False, row)
+            balance = await conn.fetchval(
+                f"""
+                WITH debit AS (
+                    UPDATE {SCHEMA}.users SET points_balance = points_balance - 1
+                    WHERE id = $1 AND points_balance >= 1 RETURNING id, points_balance
+                ), recorded AS (
+                    INSERT INTO {SCHEMA}.points_ledger (user_id, reason, delta, lead_id)
+                    SELECT id, 'contact_unlock', -1, $2 FROM debit RETURNING user_id
+                )
+                SELECT points_balance FROM debit JOIN recorded ON recorded.user_id = debit.id
+                """, user_id, lead_id,
+            )
+            if balance is None:
+                return ContactUnlock(0, False, None)
+            return ContactUnlock(balance, True, row)
 
     async def ensure_user_category_state(
         self, user_id: int, category_id: int, free_total: int
@@ -718,6 +793,17 @@ class Database:
             lead_id,
         )
         return row is not None
+
+    async def balance_for_delivery(self, user_id: int, lead_id: int) -> int | None:
+        """Read at send time, not when we loaded the entire recipient list."""
+        return await self._pool().fetchval(
+            f"""
+            SELECT points_balance FROM {SCHEMA}.users
+            WHERE id = $1 AND NOT EXISTS (
+                SELECT 1 FROM {SCHEMA}.sent_leads WHERE user_id = $1 AND lead_id = $2
+            )
+            """, user_id, lead_id,
+        )
 
     async def get_max_sent_lead_id(self, user_id: int, category_id: int) -> int:
         value = await self._pool().fetchval(
