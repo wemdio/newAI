@@ -70,15 +70,17 @@ export const getSupabase = () => {
 /**
  * Test database connection
  */
-export const testConnection = async () => {
+export const testConnection = async (signal = AbortSignal.timeout(3000)) => {
   try {
     const supabase = getSupabase();
     
-    // Simple query to test connection
-    const { data, error } = await supabase
+    // A count aggregates the entire history even with LIMIT 1. Probe the scanner's index instead.
+    const { error } = await supabase
       .from('messages')
-      .select('count')
-      .limit(1);
+      .select('id')
+      .order('id', { ascending: false })
+      .limit(1)
+      .abortSignal(signal);
 
     if (error) {
       throw new DatabaseError('Database connection test failed', { error });
@@ -95,17 +97,17 @@ export const testConnection = async () => {
 /**
  * Health check for database
  */
-export const healthCheck = async () => {
+export const healthCheck = async (signal) => {
   try {
-    await testConnection();
+    await testConnection(signal);
     return {
       status: 'healthy',
       message: 'Database connection is working'
     };
-  } catch (error) {
+  } catch {
     return {
       status: 'unhealthy',
-      message: error.message
+      message: 'Database connection test failed'
     };
   }
 };

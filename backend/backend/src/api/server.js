@@ -4,8 +4,7 @@ import helmet from 'helmet';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { initializeDatabase, healthCheck as dbHealthCheck } from '../config/database.js';
-import { healthCheck as openrouterHealthCheck } from '../config/openrouter.js';
-import { healthCheck as telegramHealthCheck } from '../config/telegram.js';
+import { healthHandler } from './routes/health.js';
 import { errorMiddleware } from '../utils/errorHandler.js';
 import { generalLimiter } from './middleware/rateLimiter.js';
 import logger from '../utils/logger.js';
@@ -106,30 +105,7 @@ app.use((req, res, next) => {
 
 // ============= ROUTES =============
 
-// Health check endpoint
-app.get('/health', async (req, res) => {
-  const checks = {
-    server: 'healthy',
-    database: await dbHealthCheck(),
-    openrouter: process.env.OPENROUTER_API_KEY ? 
-      { status: 'configured', message: 'API key present' } : 
-      { status: 'not_configured', message: 'No API key configured' },
-    telegram: process.env.TELEGRAM_BOT_TOKEN ?
-      { status: 'configured', message: 'Bot token present' } :
-      { status: 'not_configured', message: 'No bot token configured' }
-  };
-  
-  const allHealthy = Object.values(checks).every(check => 
-    typeof check === 'string' ? check === 'healthy' : 
-    check.status === 'healthy' || check.status === 'configured'
-  );
-  
-  res.status(allHealthy ? 200 : 503).json({
-    status: allHealthy ? 'healthy' : 'degraded',
-    timestamp: new Date().toISOString(),
-    checks
-  });
-});
+app.get('/health', healthHandler);
 
 // API info (moved off '/' so the SPA can be served at the root)
 app.get('/api', (req, res) => {
