@@ -11,6 +11,7 @@ import { isSleepTime } from '../utils/sleepWindow.js';
 import { processScanPage, takeScanHandoff } from './scanProgress.js';
 import { createVerificationGate } from './verificationGate.js';
 import { joynioCriteria, reviewJoynioCandidates } from './joynioLeadPolicy.js';
+import { isIndeepaConfig, indeepaCriteria } from './indeepaLeadPolicy.js';
 import { isPolzaConfig, polzaCriteria, reviewPolzaCandidates } from './polzaLeadPolicy.js';
 import { createPolzaBalanceAlert } from './polzaBalanceAlert.js';
 import { sendMessage } from '../config/telegram.js';
@@ -442,12 +443,13 @@ const processMessagesForUser = async (messages, userConfig) => {
   try {
     const polza = isPolzaConfig(userConfig);
     const onPaymentRequired = polza ? () => notifyBalance(userConfig) : undefined;
-    const criteria = polza ? polzaCriteria(userConfig) : joynioCriteria(userConfig);
+    const criteria = isIndeepaConfig(userConfig) ? indeepaCriteria(userConfig)
+      : polza ? polzaCriteria(userConfig) : joynioCriteria(userConfig);
     // Pre-filter messages (with optional embedding rescue for keyword-rejected)
     const preFilterResult = await preFilterMessages(
       messages,
       polza ? userConfig.lead_prompt : criteria,
-      { userId, apiKey: userConfig.openrouter_api_key }
+      { userId, apiKey: userConfig.openrouter_api_key, config: userConfig }
     );
 
     // Best-effort: record rescue volume to measure embedding-rescue ROI. Never blocks analysis.
@@ -714,7 +716,8 @@ const processMessagesForUser = async (messages, userConfig) => {
             userConfig.telegram_channel_id,
             null, // botToken
             userId, // userId for duplicate checking
-            messageSuggestion // message suggestion
+            messageSuggestion,
+            userConfig
           );
 
           logger.info('📬 POST RESULT FROM TELEGRAM', {

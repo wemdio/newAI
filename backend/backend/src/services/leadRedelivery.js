@@ -81,7 +81,7 @@ export const retryUnpostedLeads = async () => {
       };
 
       try {
-        const result = await postLeadToChannel(msg, analysis, cfg.telegram_channel_id, null, lead.user_id, null);
+        const result = await postLeadToChannel(msg, analysis, cfg.telegram_channel_id, null, lead.user_id, null, cfg);
         if (result?.success && !result.skipped) {
           await markLeadAsPosted(lead.id);
           attempts.delete(lead.id);

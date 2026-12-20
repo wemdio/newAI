@@ -1,5 +1,6 @@
 import { getTelegramBot, getStandaloneBot, formatLeadMessage, createLeadKeyboard, sendMessage } from '../config/telegram.js';
 import { getSupabase } from '../config/database.js';
+import { indeepaAuthorId, recentIndeepaLeads } from './indeepaLeadPolicy.js';
 import logger from '../utils/logger.js';
 import { TelegramError, DatabaseError, retryWithBackoff } from '../utils/errorHandler.js';
 
@@ -29,7 +30,16 @@ const normalizeMessageText = (text) => {
  * @param {number} daysBack - Number of days to check (default: 7)
  * @returns {object} Duplicate check result
  */
-export const checkDuplicateLead = async (lead, userId, daysBack = 7) => {
+export const checkDuplicateLead = async (lead, userId, daysBack = 7, config = null) => {
+  const authorId = indeepaAuthorId(config, userId, lead);
+  if (authorId) {
+    const since = new Date(Date.now() - daysBack * 86400000).toISOString();
+    const { data, error } = await recentIndeepaLeads(getSupabase(), userId, authorId, since)
+      .eq('posted_to_telegram', true);
+    // Defer on a failed author lookup instead of sending a potential duplicate.
+    if (error) throw error;
+    return { isDuplicate: data.length > 0, similarLeadsCount: data.length };
+  }
   try {
     const supabase = getSupabase();
     
@@ -210,9 +220,10 @@ const copyToSalesChat = async (channelId, message, keyboard, lead, analysis) => 
  * @param {string} botToken - Optional bot token
  * @param {string} userId - User ID (for duplicate checking)
  * @param {string} messageSuggestion - Optional message suggestion for sales manager
+ * @param {object} config - Scanner configuration for tenant-specific duplicate checks
  * @returns {object} Post result
  */
-export const postLeadToChannel = async (lead, analysis, channelId, botToken = null, userId = null, messageSuggestion = null) => {
+export const postLeadToChannel = async (lead, analysis, channelId, botToken = null, userId = null, messageSuggestion = null, config = null) => {
   try {
     // Check if channel ID is provided
     if (!channelId || !channelId.trim()) {
@@ -237,7 +248,7 @@ export const postLeadToChannel = async (lead, analysis, channelId, botToken = nu
     
     // Check for duplicates if userId provided
     if (userId) {
-      const duplicateCheck = await checkDuplicateLead(lead, userId);
+      const duplicateCheck = await checkDuplicateLead(lead, userId, 7, config);
       if (duplicateCheck.isDuplicate) {
         logger.info('Skipping duplicate lead', {
           leadId: lead.id,

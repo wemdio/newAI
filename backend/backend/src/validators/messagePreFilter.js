@@ -1,4 +1,5 @@
 import logger from '../utils/logger.js';
+import { isIndeepaConfig } from '../services/indeepaLeadPolicy.js';
 import { extractCriteria } from '../prompts/promptBuilder.js';
 import { getCriteriaEmbedding, generateEmbeddings, cosineSimilarity, isApiKeyBlocked, markApiKeyFailed } from '../services/embeddingService.js';
 
@@ -9,6 +10,7 @@ const SHORT_DOMAIN_KEYWORDS = new Set([
   'фф', 'fbs', 'фбс', 'fbo', 'фбо', 'fbw', 'wb', 'вб'
 ]);
 const keywordTokens = (text) => text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) || [];
+const INDEEPA_METRICS = new Set(['спп', 'дрр']);
 
 /**
  * Pre-filter messages before sending to AI
@@ -76,7 +78,7 @@ const addTransliterations = (text) => {
  * @param {string} userCriteria - User-defined lead criteria
  * @returns {array} Array of keywords (expanded with transliterations)
  */
-export const extractKeywords = (userCriteria) => {
+export const extractKeywords = (userCriteria, config = null) => {
   // Common markers for negative sections (case insensitive)
   const negativeMarkers = [
     'НЕ СЧИТАТЬ ЛИДОМ',
@@ -153,8 +155,9 @@ export const extractKeywords = (userCriteria) => {
   
   words.forEach(word => keywords.add(word));
   // Only enable abbreviations explicitly present in the positive criteria.
+  const indeepa = isIndeepaConfig(config);
   keywordTokens(positiveCriteria).forEach(word => {
-    if (SHORT_DOMAIN_KEYWORDS.has(word)) keywords.add(word);
+    if (SHORT_DOMAIN_KEYWORDS.has(word) || (indeepa && INDEEPA_METRICS.has(word))) keywords.add(word);
   });
   // Sellers commonly abbreviate fulfillment; do not enable it for unrelated clients.
   if (keywordTokens(positiveCriteria).some(word =>
@@ -194,7 +197,7 @@ export const hasKeywordMatch = (message, keywords) => {
   // Find matching keywords
   const tokens = new Set(keywordTokens(searchableText));
   const matchedKeywords = keywords.filter(keyword =>
-    SHORT_DOMAIN_KEYWORDS.has(keyword.toLowerCase())
+    SHORT_DOMAIN_KEYWORDS.has(keyword.toLowerCase()) || INDEEPA_METRICS.has(keyword.toLowerCase())
       ? tokens.has(keyword.toLowerCase())
       : expandedSearchText.includes(keyword.toLowerCase())
   );
@@ -450,7 +453,7 @@ export const preFilterMessages = async (messages, userCriteria, options = {}) =>
   const startTime = Date.now();
   
   // Extract keywords once for all messages
-  const keywords = extractKeywords(userCriteria);
+  const keywords = extractKeywords(userCriteria, options.config);
   
   logger.info('Pre-filtering messages (optimized mode)', {
     totalMessages: messages.length,

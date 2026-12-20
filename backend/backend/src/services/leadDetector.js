@@ -7,6 +7,7 @@ import logger from '../utils/logger.js';
 import { DatabaseError } from '../utils/errorHandler.js';
 import { canUpgradeJoynioDuplicate, isDirectJoynioCandidate, isJoynioConfig } from './joynioLeadPolicy.js';
 import { canAcceptPolzaRepeat, isPolzaConfig } from './polzaLeadPolicy.js';
+import { indeepaAuthorId, indeepaCriteria, isIndeepaConfig, recentIndeepaLeads } from './indeepaLeadPolicy.js';
 
 /**
  * Gemini double-check cost optimization
@@ -244,8 +245,9 @@ export const saveDetectedLead = async (userId, message, analysis, config = null)
       .limit(1);
 
     const polza = isPolzaConfig(config) && config.user_id === userId;
+    const authorId = indeepaAuthorId(config, userId, message);
     if (exactCheckError) {
-      if (polza) throw exactCheckError;
+      if (polza || authorId) throw exactCheckError;
       logger.warn('Failed to check exact lead duplicate, proceeding with save', {
         userId,
         messageId: message.id,
@@ -267,29 +269,21 @@ export const saveDetectedLead = async (userId, message, analysis, config = null)
     // Check for duplicates in the last 7 days
     const sevenDaysAgo = new Date(now - 7 * 24 * 60 * 60 * 1000);
     
-    // Build duplicate check query
-    let duplicateQuery = supabase
-      .from('detected_leads')
-      .select(joynioUpgrade || polza
-        ? 'id, detected_at, sender_id, message_id, confidence_score, posted_to_telegram, is_contacted, lead_status, skip_reason, notes'
-        : 'id, detected_at, sender_id')
-      .eq('user_id', userId)
-      .gte('detected_at', sevenDaysAgo.toISOString());
-    
-    // If we have a username, check by username
-    // Otherwise, check by message_hash to avoid exact duplicate messages
-    if (message.username) {
-      duplicateQuery = duplicateQuery.eq('sender_id', String(senderId));
-    } else {
-      // No username - check if we've seen this exact message before
-      duplicateQuery = duplicateQuery.eq('message_hash', messageHash);
-    }
-    
     const duplicateLimit = polza ? 10 : joynioUpgrade ? 2 : 1;
-    const { data: existingLeads, error: checkError } = await duplicateQuery.limit(duplicateLimit);
+    const duplicateQuery = authorId
+      ? recentIndeepaLeads(supabase, userId, authorId, sevenDaysAgo.toISOString())
+      : supabase.from('detected_leads')
+        .select(joynioUpgrade || polza
+          ? 'id, detected_at, sender_id, message_id, confidence_score, posted_to_telegram, is_contacted, lead_status, skip_reason, notes'
+          : 'id, detected_at, sender_id')
+        .eq('user_id', userId)
+        .gte('detected_at', sevenDaysAgo.toISOString())
+        .eq(message.username ? 'sender_id' : 'message_hash', String(senderId))
+        .limit(duplicateLimit);
+    const { data: existingLeads, error: checkError } = await duplicateQuery;
     
     if (checkError) {
-      if (joynioUpgrade || polza) throw checkError;
+      if (joynioUpgrade || polza || authorId) throw checkError;
       logger.warn('Failed to check for duplicates, proceeding with save', {
         error: checkError.message
       });
@@ -329,7 +323,7 @@ export const saveDetectedLead = async (userId, message, analysis, config = null)
         messageId: message.id,
         existingLeadId: existingLeads[0].id,
         lastDetected: existingLeads[0].detected_at,
-        checkType: message.username ? 'by_username' : 'by_message_hash'
+        checkType: authorId ? 'by_telegram_id' : message.username ? 'by_username' : 'by_message_hash'
       });
       return null; // Skip duplicate
     }
@@ -421,7 +415,9 @@ export const detectLeads = async (userId, userConfig, options = {}) => {
     }
     
     // Step 2: Pre-filter messages (with optional embedding rescue)
-    const preFilterResult = await preFilterMessages(messages, userConfig.lead_prompt, {
+    const criteria = indeepaCriteria(userConfig);
+    const preFilterResult = await preFilterMessages(messages, criteria, {
+      config: userConfig,
       userId,
       apiKey: userConfig.openrouter_api_key
     });
@@ -466,7 +462,7 @@ export const detectLeads = async (userId, userConfig, options = {}) => {
     // Step 4: Analyze with AI
     const analysisResult = await analyzeBatch(
       messagesToAnalyze,
-      userConfig.lead_prompt,
+      criteria,
       userConfig.openrouter_api_key,
       { 
         maxConcurrent: parseInt(process.env.AI_CONCURRENCY || '20', 10),
@@ -489,7 +485,7 @@ export const detectLeads = async (userId, userConfig, options = {}) => {
           verification = await doubleCheckLead(
             match.message,
             match.analysis.aiResponse,
-            userConfig.lead_prompt,
+            criteria,
             userConfig.openrouter_api_key
           );
 
@@ -512,7 +508,8 @@ export const detectLeads = async (userId, userConfig, options = {}) => {
           });
         }
 
-        const savedLead = await saveDetectedLead(userId, match.message, match.analysis);
+        const savedLead = await saveDetectedLead(userId, match.message, match.analysis,
+          isIndeepaConfig(userConfig) ? userConfig : null);
         
         // Skip if duplicate (savedLead will be null)
         if (!savedLead) {
