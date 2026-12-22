@@ -1,5 +1,5 @@
 import logger from '../utils/logger.js';
-import { isIndeepaConfig } from '../services/indeepaLeadPolicy.js';
+import { isIndeepaConfig, isSellerReportCalculation } from '../services/indeepaLeadPolicy.js';
 import { extractCriteria } from '../prompts/promptBuilder.js';
 import { getCriteriaEmbedding, generateEmbeddings, cosineSimilarity, isApiKeyBlocked, markApiKeyFailed } from '../services/embeddingService.js';
 
@@ -454,6 +454,7 @@ export const preFilterMessages = async (messages, userCriteria, options = {}) =>
   
   // Extract keywords once for all messages
   const keywords = extractKeywords(userCriteria, options.config);
+  const indeepa = isIndeepaConfig(options.config);
   
   logger.info('Pre-filtering messages (optimized mode)', {
     totalMessages: messages.length,
@@ -475,7 +476,10 @@ export const preFilterMessages = async (messages, userCriteria, options = {}) =>
   for (const message of messages) {
     const filterResult = preFilterMessage(message, userCriteria, keywords);
     
-    if (filterResult.passes) {
+    const contextual = indeepa && !filterResult.passes && filterResult.checks.quality.isQuality &&
+      (isSellerReportCalculation(message) || message._indeepaContext?.some(text =>
+        hasKeywordMatch({ message: text }, keywords).matches));
+    if (filterResult.passes || contextual) {
       results.passed.push(message);
       results.stats.passed++;
     } else {

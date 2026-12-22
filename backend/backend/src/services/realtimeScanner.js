@@ -12,6 +12,7 @@ import { processScanPage, takeScanHandoff } from './scanProgress.js';
 import { createVerificationGate } from './verificationGate.js';
 import { joynioCriteria, reviewJoynioCandidates } from './joynioLeadPolicy.js';
 import { isIndeepaConfig, indeepaCriteria } from './indeepaLeadPolicy.js';
+import { createIndeepaContext } from './indeepaContext.js';
 import { isPolzaConfig, polzaCriteria, reviewPolzaCandidates } from './polzaLeadPolicy.js';
 import { createPolzaBalanceAlert } from './polzaBalanceAlert.js';
 import { sendMessage } from '../config/telegram.js';
@@ -200,6 +201,7 @@ let redeliveryTimer = null;
 let userLastProcessedIds = new Map();
 const userCompletedIds = new Map();
 const verificationGate = createVerificationGate(doubleCheckLead);
+const indeepaContext = createIndeepaContext();
 const notifyBalance = createPolzaBalanceAlert(sendMessage);
 
 // Track per-user sleep state so we only log transitions (asleep<->awake), not every 5s tick
@@ -278,6 +280,7 @@ const processBatch = async () => {
     
     // Get active user configs
     const activeUsers = await getActiveUserConfigs();
+    if (!activeUsers.some(isIndeepaConfig)) indeepaContext.clear();
 
     if (activeUsers.length === 0) {
       logger.debug('No active users to process messages for');
@@ -365,6 +368,7 @@ const processBatch = async () => {
         const wasSleeping = userSleepState.get(userId) === true;
 
         if (inSleep) {
+          if (isIndeepaConfig(userConfig)) indeepaContext.clear();
           const latestId = messages[messages.length - 1].id;
           userLastProcessedIds.set(userId, latestId);
           userCompletedIds.delete(userId);
@@ -443,11 +447,12 @@ const processMessagesForUser = async (messages, userConfig) => {
   try {
     const polza = isPolzaConfig(userConfig);
     const onPaymentRequired = polza ? () => notifyBalance(userConfig) : undefined;
-    const criteria = isIndeepaConfig(userConfig) ? indeepaCriteria(userConfig)
+    const indeepa = isIndeepaConfig(userConfig);
+    const criteria = indeepa ? indeepaCriteria(userConfig)
       : polza ? polzaCriteria(userConfig) : joynioCriteria(userConfig);
     // Pre-filter messages (with optional embedding rescue for keyword-rejected)
     const preFilterResult = await preFilterMessages(
-      messages,
+      indeepa ? indeepaContext.prepare(messages, userConfig) : messages,
       polza ? userConfig.lead_prompt : criteria,
       { userId, apiKey: userConfig.openrouter_api_key, config: userConfig }
     );
@@ -478,6 +483,7 @@ const processMessagesForUser = async (messages, userConfig) => {
     logger.info('Messages passed pre-filter', {
       userId,
       passed: preFilterResult.passed.length,
+      ...(indeepa && { withAuthorContext: preFilterResult.passed.filter(row => row._indeepaContext).length }),
       total: messages.length
     });
 
@@ -814,6 +820,7 @@ export const startRealtimeScanner = async () => {
     userCompletedIds.clear();
     verificationGate.retryAt.clear();
     userSleepState.clear();
+    indeepaContext.clear();
 
     logger.info('Scanner initialized - each user will track their own message position');
 
@@ -912,6 +919,7 @@ export const stopRealtimeScanner = async () => {
     userCompletedIds.clear();
     verificationGate.retryAt.clear();
     userSleepState.clear();
+    indeepaContext.clear();
     isProcessingBatch = false;
 
     logger.info('✅ Realtime scanner stopped');

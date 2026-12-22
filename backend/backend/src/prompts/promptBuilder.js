@@ -47,6 +47,7 @@ ${userCriteria}`;
 const messageData = (message) => ({
   ...(message.id != null ? { id: String(message.id) } : {}),
   message: message.message || '',
+  ...(message._indeepaContext?.length ? { previous_by_author: message._indeepaContext } : {}),
   ...(message.chat_name ? { chat_name: message.chat_name } : {}),
   ...(message.username ? { username: message.username } : {}),
   ...(message.bio ? { bio: message.bio } : {})
