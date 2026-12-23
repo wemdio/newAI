@@ -23,6 +23,22 @@ export function takeScanHandoff(activeUsers, path = '.scan-resume.json', now = D
   return cursors;
 }
 
+// Forget the read position (and retry/sleep state) of accounts that are switched off,
+// so a reactivated account starts from new messages instead of replaying the pause.
+// Call only with a successfully loaded list: an empty list means everyone is off.
+export function dropInactiveScanState(activeUsers, stores) {
+  const activeIds = new Set(activeUsers.map(user => user.user_id));
+  const dropped = new Set();
+  for (const store of stores) {
+    for (const userId of store.keys()) {
+      if (activeIds.has(userId)) continue;
+      store.delete(userId);
+      dropped.add(userId);
+    }
+  }
+  return [...dropped];
+}
+
 // Keep the cursor before the first failure, while avoiding repeated paid analysis
 // of later messages that have already completed in this polling page.
 export const processScanPage = async (messages, previousId, completedIds, processMessages) => {

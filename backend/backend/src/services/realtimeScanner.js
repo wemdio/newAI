@@ -8,7 +8,7 @@ import { postLeadToChannel, markLeadAsPosted } from './telegramPoster.js';
 import { generateMessageSuggestion } from './messageSuggestion.js';
 import { retryUnpostedLeads } from './leadRedelivery.js';
 import { isSleepTime } from '../utils/sleepWindow.js';
-import { processScanPage, takeScanHandoff } from './scanProgress.js';
+import { dropInactiveScanState, processScanPage, takeScanHandoff } from './scanProgress.js';
 import { createVerificationGate } from './verificationGate.js';
 import { joynioCriteria, reviewJoynioCandidates } from './joynioLeadPolicy.js';
 import { isIndeepaConfig, indeepaCriteria } from './indeepaLeadPolicy.js';
@@ -281,6 +281,14 @@ const processBatch = async () => {
     // Get active user configs
     const activeUsers = await getActiveUserConfigs();
     if (!activeUsers.some(isIndeepaConfig)) indeepaContext.clear();
+
+    // getActiveUserConfigs throws on a failed read, so a missing account is really off.
+    const paused = dropInactiveScanState(activeUsers, [
+      userLastProcessedIds, userCompletedIds, verificationGate.retryAt, userSleepState
+    ]);
+    if (paused.length > 0) {
+      logger.info('Forgot scan positions of deactivated accounts', { userIds: paused });
+    }
 
     if (activeUsers.length === 0) {
       logger.debug('No active users to process messages for');

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { processScanPage, takeScanHandoff } from './scanProgress.js';
+import { dropInactiveScanState, processScanPage, takeScanHandoff } from './scanProgress.js';
 
 test('deployment handoff is scoped to active accounts and consumed once; no stale replay', t => {
   const dir = mkdtempSync(join(tmpdir(), 'scan-resume-'));
@@ -58,4 +58,26 @@ test('unknown failure IDs cannot silently acknowledge a page', async () => {
   const done = new Set();
   await assert.rejects(processScanPage([{ id: 10 }], 0, done, async () => [99]));
   assert.equal(done.size, 0);
+});
+
+test('a paused account loses its position; active accounts keep theirs', () => {
+  const positions = new Map([['on', 100], ['off', 90]]);
+  const completed = new Map([['on', new Set(['101'])], ['off', new Set(['91'])]]);
+  const retryAt = new Map([['off', 5]]);
+  const sleeping = new Map([['on', false], ['off', true]]);
+  const stores = [positions, completed, retryAt, sleeping];
+  assert.deepEqual(dropInactiveScanState([{ user_id: 'on' }], stores), ['off']);
+  assert.deepEqual([...positions], [['on', 100]]);
+  assert.deepEqual([...completed.get('on')], ['101']);
+  assert.ok(stores.every(store => !store.has('off')));
+  // Reactivation: no position, so the scanner starts from the newest message.
+  assert.deepEqual(dropInactiveScanState([{ user_id: 'on' }, { user_id: 'off' }], stores), []);
+  assert.equal(positions.get('off'), undefined);
+  assert.equal(positions.get('on'), 100);
+});
+
+test('switching off the last account clears its position too', () => {
+  const positions = new Map([['only', 7]]);
+  assert.deepEqual(dropInactiveScanState([], [positions]), ['only']);
+  assert.equal(positions.size, 0);
 });
