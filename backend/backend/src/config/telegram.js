@@ -225,10 +225,17 @@ export const sendMessage = async (channelId, message, options = {}, token = null
 };
 
 /**
- * Format lead message for Telegram
+ * Link to the lead's message in the source chat.
+ * For authors without a username the parser stores it at the end of profile_link:
+ * `Профиль скрыт. Сообщение в чате "...": https://t.me/<chat>/<message id>`.
  * @param {object} lead - Lead data
- * @param {object} analysis - AI analysis results
+ * @returns {string|null} Message URL, or null for private chats
  */
+export const getMessageLink = (lead) =>
+  lead.telegram_message_link
+  || String(lead.profile_link || '').match(/https:\/\/t\.me\/[A-Za-z0-9_]+\/\d+$/)?.[0]
+  || null;
+
 /**
  * Create inline keyboard for lead message
  * @param {object} lead - Lead data
@@ -236,6 +243,7 @@ export const sendMessage = async (channelId, message, options = {}, token = null
  */
 export const createLeadKeyboard = (lead) => {
   const buttons = [];
+  const messageLink = getMessageLink(lead);
   
   if (lead.username) {
     // If username is available, add button with deep link to profile
@@ -243,11 +251,11 @@ export const createLeadKeyboard = (lead) => {
       text: '✉️ Написать',
       url: `https://t.me/${lead.username}`
     }]);
-  } else if (lead.telegram_message_link) {
+  } else if (messageLink) {
     // If no username but message link is available
     buttons.push([{
       text: '💬 Открыть сообщение',
-      url: lead.telegram_message_link
+      url: messageLink
     }]);
   } else if (lead.chat_id && lead.telegram_message_id) {
     // Try to construct deep link to message
@@ -265,6 +273,11 @@ export const createLeadKeyboard = (lead) => {
   };
 };
 
+/**
+ * Format lead message for Telegram
+ * @param {object} lead - Lead data
+ * @param {object} analysis - AI analysis results
+ */
 export const formatLeadMessage = (lead, analysis, messageSuggestion = null) => {
   const escapeMarkdown = (text) => {
     if (!text) return 'Не указано';
@@ -291,6 +304,12 @@ export const formatLeadMessage = (lead, analysis, messageSuggestion = null) => {
     ? '@' + escapeMarkdown(lead.username)
     : '🔒 _Скрыт пользователем_';
   
+  // In the text, not only in the button: forwarded cards lose their buttons.
+  const messageLink = lead.username ? null : getMessageLink(lead);
+  const messageLinkLine = messageLink
+    ? `\n• *Ссылка на сообщение:* ${escapeMarkdown(messageLink)}`
+    : '';
+  
   let message = `
 👤 *Контактная информация*
 • *Имя:* ${escapeMarkdown(fullName)}
@@ -299,7 +318,7 @@ export const formatLeadMessage = (lead, analysis, messageSuggestion = null) => {
 
 📱 *Источник*
 • *Канал:* ${escapeMarkdown(lead.chat_name)}
-• *Время:* ${escapeMarkdown(new Date(lead.message_time).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' }))}
+• *Время:* ${escapeMarkdown(new Date(lead.message_time).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' }))}${messageLinkLine}
 
 💬 *Сообщение лида*
 *${escapeMarkdown(lead.message)}*
